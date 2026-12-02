@@ -1,13 +1,10 @@
-from types import SimpleNamespace
-
 import numpy as np
 import torch
-from skimage.exposure import rescale_intensity
-from skimage.transform import rescale, resize
 
 from .config import load_config
 from .model import build_model, load_weights
-from .postprocessing import postproc_multimask
+from .postprocessing import postprocess_detections, unscale_results
+from .preprocessing import rescale_and_normalize
 
 
 def _resolve_device(device):
@@ -47,60 +44,9 @@ class YeastMatePredictor():
     def device(self):
         return next(self.model.parameters()).device
 
-    @staticmethod
-    def rescale_and_normalize(image, pixel_size, reference_pixel_size=110, lower_quantile=1.5, upper_quantile=98.5):
-        lq, uq = np.percentile(image, [lower_quantile, upper_quantile])
-        image = rescale_intensity(image, in_range=(lq,uq), out_range=(0,1))
-        image = image.astype(np.float32)
-
-        scale_factor = pixel_size/reference_pixel_size
-
-        if scale_factor != 1.0:
-            image = rescale(image, scale_factor, preserve_range=True)
-
-        return image
-
-    @staticmethod
-    def postprocess_instances(instances, possible_comps, optional_object_score_threshold=0.15, parent_override_threshold=2, score_thresholds={0:0.9, 1:0.5, 2:0.5}):
-        """
-        instances: one result of the model (dict with boxes, scores, labels, masks, image_size),
-        or detectron2 Instances from the training model.
-        """
-        if isinstance(instances, dict):
-            instances = SimpleNamespace(
-                pred_boxes=instances['boxes'],
-                scores=instances['scores'],
-                pred_classes=instances['labels'] - 1,  # torchvision: 0 = background
-                pred_masks=instances['masks'],  # (N, mask classes, 28, 28) label probabilities
-                image_size=instances['image_size'],
-            )
-
-        possible_comps_dict = {}
-        for n in range(len(possible_comps)):
-            new_comps = {}
-            for key in possible_comps[n]:
-                new_comps[int(key)] = possible_comps[n][key]
-
-            possible_comps_dict[n+1] = new_comps
-
-        things, mask = postproc_multimask(instances, possible_comps_dict, \
-            optional_object_score_threshold=optional_object_score_threshold,\
-                 parent_override_thresh=parent_override_threshold, \
-                     score_thresholds=score_thresholds)
-
-        return things, mask
-
-    @staticmethod
-    def unscale_results(things, mask, original_shape):
-        scale_factor = original_shape[0]/mask.shape[0]
-
-        if scale_factor != 1.0:
-            for key, thing in things.items():
-                things[key]['box'] = [int(x*scale_factor) for x in thing['box']]
-
-            mask = resize(mask, original_shape, preserve_range=True, anti_aliasing=False, order=0)
-
-        return things, mask
+    rescale_and_normalize = staticmethod(rescale_and_normalize)
+    postprocess_instances = staticmethod(postprocess_detections)
+    unscale_results = staticmethod(unscale_results)
 
     def predict(self, image, score_thresholds={0:0.9, 1:0.75, 2:0.75}):
         """

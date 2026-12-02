@@ -12,10 +12,14 @@ are patched here:
   for the predicted class
 - background class first in torchvision, last in detectron2 (see convert_detectron2_weights)
 
+Some parts are written so that the model can be exported with torch.export / ONNX (see onnx_model.py):
+no Python computations on image sizes or on the number of detections.
+
     model = build_model(load_config('yeastmatedetector/configs/yeastmate.yaml'))
     load_weights(model, 'models/yeastmate_weights.pth')
     result = model([image_tensor])[0]   # (3, H, W) float32, normalized to [0, 1]
 """
+import math
 import os
 import re
 from urllib.parse import urlparse
@@ -29,10 +33,11 @@ from torchvision.models.detection.faster_rcnn import FastRCNNConvFCHead, FastRCN
 from torchvision.models.detection.generalized_rcnn import GeneralizedRCNN
 from torchvision.models.detection.mask_rcnn import MaskRCNNHeads, MaskRCNNPredictor
 from torchvision.models.detection.roi_heads import RoIHeads
+from torchvision.models.detection import _utils as det_utils
 from torchvision.models.detection.rpn import RegionProposalNetwork, RPNHead
 from torchvision.models.detection.transform import GeneralizedRCNNTransform
 from torchvision.ops import FrozenBatchNorm2d, MultiScaleRoIAlign, roi_align
-from torchvision.ops.poolers import _convert_to_roi_format, _filter_input, _setup_scales
+from torchvision.ops.poolers import _convert_to_roi_format, _filter_input, initLevelMapper
 
 
 # ---------------------------------------------------------------- patched torchvision components
@@ -43,6 +48,14 @@ class NoResizeTransform(GeneralizedRCNNTransform):
 
     def resize(self, image, target=None):
         return image, target
+
+    def batch_images(self, images, size_divisible=32):
+        if len(images) > 1:
+            return super().batch_images(images, size_divisible)
+        # same zero padding as torchvision for a single image, but without computing the size in Python
+        image = images[0]
+        pad_h, pad_w = (-image.shape[-2]) % size_divisible, (-image.shape[-1]) % size_divisible
+        return F.pad(image, (0, pad_w, 0, pad_h))[None]
 
     def postprocess(self, result, image_shapes, original_image_sizes):
         return result  # nothing to undo; keep the 28x28 multi-label masks (pasted in postprocessing)
@@ -78,21 +91,58 @@ class Detectron2AnchorGenerator(AnchorGenerator):
 
 
 class MultiScaleRoIAlignV2(MultiScaleRoIAlign):
-    """detectron2 POOLER_TYPE 'ROIAlignV2': roi_align(aligned=True), which torchvision does not expose."""
+    """
+    detectron2 POOLER_TYPE 'ROIAlignV2': roi_align(aligned=True), which torchvision does not expose.
+
+    Differences to torchvision's MultiScaleRoIAlign that allow export (same results):
+    - the scales of the feature maps are given by their strides, instead of being inferred from the
+      feature map and image sizes on the first call
+    - when exporting, every RoI is pooled from every level and the right level selected with torch.where,
+      instead of writing the RoIs of each level into the rows selected for it (data-dependent sizes, which
+      torch.export cannot handle). This is ~30-50% slower for the whole model, so only used for export.
+    """
+
+    def __init__(self, featmap_names, output_size, sampling_ratio, strides=(4, 8, 16, 32)):
+        super().__init__(featmap_names, output_size, sampling_ratio)
+        self.scales = [1.0 / s for s in strides]
+        self.map_levels = initLevelMapper(int(math.log2(strides[0])), int(math.log2(strides[-1])),
+                                          canonical_scale=self.canonical_scale, canonical_level=self.canonical_level)
 
     def forward(self, x, boxes, image_shapes):
         x_filtered = _filter_input(x, self.featmap_names)
-        if self.scales is None or self.map_levels is None:
-            self.scales, self.map_levels = _setup_scales(
-                x_filtered, image_shapes, self.canonical_scale, self.canonical_level)
         rois = _convert_to_roi_format(boxes)
         levels = self.map_levels(boxes)
+
+        if torch.compiler.is_exporting():
+            result = None
+            for level, (feat, scale) in enumerate(zip(x_filtered, self.scales)):
+                pooled = roi_align(feat, rois, self.output_size, spatial_scale=scale,
+                                   sampling_ratio=self.sampling_ratio, aligned=True)
+                result = pooled if result is None else torch.where((levels == level)[:, None, None, None], pooled, result)
+            return result
+
         result = x_filtered[0].new_zeros((len(rois), x_filtered[0].shape[1], *self.output_size))
         for level, (feat, scale) in enumerate(zip(x_filtered, self.scales)):
             idx = torch.where(levels == level)[0]
             result[idx] = roi_align(feat, rois[idx], self.output_size, spatial_scale=scale,
                                     sampling_ratio=self.sampling_ratio, aligned=True).to(result.dtype)
         return result
+
+
+class SlicingRegionProposalNetwork(RegionProposalNetwork):
+    """torchvision's RPN, but taking the anchors of each FPN level by slicing instead of split(), which
+    torch.export cannot handle with dynamic image sizes (same results)."""
+
+    def _get_top_n_idx(self, objectness, num_anchors_per_level):
+        r = []
+        offset = 0
+        for num_anchors in num_anchors_per_level:
+            ob = objectness[:, offset:offset + num_anchors]
+            pre_nms_top_n = det_utils._topk_min(ob, self.pre_nms_top_n(), 1)
+            _, top_n_idx = ob.topk(pre_nms_top_n, dim=1)
+            r.append(top_n_idx + offset)
+            offset += num_anchors
+        return torch.cat(r, dim=1)
 
 
 class MultiMaskRoIHeads(RoIHeads):
@@ -107,7 +157,9 @@ class MultiMaskRoIHeads(RoIHeads):
         boxes, scores, labels = self.postprocess_detections(class_logits, box_regression, proposals, image_shapes)
 
         mask_logits = self.mask_predictor(self.mask_head(self.mask_roi_pool(features, boxes, image_shapes)))
-        mask_probs = mask_logits.softmax(dim=1).split([len(b) for b in boxes])
+        mask_probs = mask_logits.softmax(dim=1)
+        # split per image (not for a single image: the number of detections is not known when exporting)
+        mask_probs = [mask_probs] if len(boxes) == 1 else mask_probs.split([len(b) for b in boxes])
 
         result = [{"boxes": b, "scores": s, "labels": l, "masks": m, "image_size": tuple(size)}
                   for b, s, l, m, size in zip(boxes, scores, labels, mask_probs, image_shapes)]
@@ -200,7 +252,7 @@ def build_model(cfg):
     if len(ratios) == 1:
         ratios = ratios * len(sizes)
     anchor_gen = Detectron2AnchorGenerator(sizes, ratios, strides=(4, 8, 16, 32, 64))  # p2-p6
-    rpn = RegionProposalNetwork(
+    rpn = SlicingRegionProposalNetwork(
         anchor_gen, RPNHead(256, len(ratios[0]) * len(sizes[0]), conv_depth=1),
         # training settings, unused here
         fg_iou_thresh=0.7, bg_iou_thresh=0.3, batch_size_per_image=256, positive_fraction=0.5,

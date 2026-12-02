@@ -1,5 +1,8 @@
+from types import SimpleNamespace
+
 import numpy as np
 from scipy.optimize import linear_sum_assignment
+from skimage.transform import resize
 
 
 class BoxLocalMasks:
@@ -414,3 +417,48 @@ def _cleanup_multiple_assignments(detections, possible_compositions, cls_offset 
     # delete compound objects marked for deletion
     for k in compound_objects_to_delete:
         detections.pop(k)
+
+
+def postprocess_detections(result, possible_comps, optional_object_score_threshold=0.15, parent_override_threshold=2,
+                           score_thresholds={0:0.9, 1:0.5, 2:0.5}):
+    """
+    YeastMate postprocessing of the network output for one image. Returns the detections and the label mask.
+
+    result: dict with boxes, scores, labels (0 = background), masks and image_size (torch tensors or numpy
+        arrays: the torchvision model or the ONNX model), or detectron2 Instances from the training model.
+    possible_comps: POSTPROCESSING.POSSIBLE_COMPS of the config.
+    """
+    if isinstance(result, dict):
+        result = SimpleNamespace(
+            pred_boxes=result['boxes'],
+            scores=result['scores'],
+            pred_classes=result['labels'] - 1,
+            pred_masks=result['masks'],  # (N, mask classes, 28, 28) label probabilities
+            image_size=result['image_size'],
+        )
+
+    possible_comps_dict = {}
+    for n in range(len(possible_comps)):
+        new_comps = {}
+        for key in possible_comps[n]:
+            new_comps[int(key)] = possible_comps[n][key]
+
+        possible_comps_dict[n+1] = new_comps
+
+    return postproc_multimask(result, possible_comps_dict,
+                              optional_object_score_threshold=optional_object_score_threshold,
+                              parent_override_thresh=parent_override_threshold,
+                              score_thresholds=score_thresholds)
+
+
+def unscale_results(things, mask, original_shape):
+    """Scale detections and label mask back to the original image size (undo rescaling to the reference pixel size)."""
+    scale_factor = original_shape[0]/mask.shape[0]
+
+    if scale_factor != 1.0:
+        for key, thing in things.items():
+            things[key]['box'] = [int(x*scale_factor) for x in thing['box']]
+
+        mask = resize(mask, original_shape, preserve_range=True, anti_aliasing=False, order=0)
+
+    return things, mask

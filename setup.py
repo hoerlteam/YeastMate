@@ -31,6 +31,8 @@ setuptools.setup(
         "flask",
         "waitress",
     ],
+    # ONNX export (onnx, onnxscript) and inference without torch (onnxruntime): pip install yeastmatedetector[onnx]
+    extras_require={"onnx": ["onnx", "onnxscript", "onnxruntime"]},
     # detectron2 (training only) is not on PyPI, see requirements-train.txt
     package_data={"yeastmatedetector": ["configs/*.yaml"]},
 )

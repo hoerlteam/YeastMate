@@ -1,16 +1,12 @@
 # adapted from detectron2.structures.masks.py (v0.5)
 # Copyright (c) Facebook, Inc. and its affiliates.
 
-import copy
-import itertools
 import numpy as np
-from typing import Any, Iterator, List, Union
+from typing import Any, List, Union
 import torch
 
 from detectron2.structures import Boxes
 from detectron2.layers.roi_align import ROIAlign
-from detectron2.structures import ROIMasks, PolygonMasks
-from detectron2.utils.memory import retry_if_cuda_oom
 
 
 class BitMasksMulticlass:
@@ -138,74 +134,3 @@ class BitMasksMulticlass:
 
         cat_bitmasks = type(bitmasks_list[0])(torch.cat([bm.tensor for bm in bitmasks_list], dim=0))
         return cat_bitmasks
-
-
-class ROIMasksMulticlass(ROIMasks):
-    """
-    Represent masks by N smaller masks defined in some ROIs. Once ROI boxes are given,
-    full-image bitmask can be obtained by "pasting" the mask on the region defined
-    by the corresponding ROI box.
-    """
-
-    def __init__(self, tensor: torch.Tensor):
-        """
-        Args:
-            tensor: (N, M, M) mask tensor that defines the mask within each ROI.
-        """
-        if tensor.dim() != 4:
-            raise ValueError("ROIMasksMulticlass must take a masks of 4 dimension.")
-        self.tensor = tensor
-
-    def to(self, device: torch.device) -> "ROIMasksMulticlass":
-        return ROIMasksMulticlass(self.tensor.to(device))
-
-    @property
-    def device(self) -> "device":
-        return self.tensor.device
-
-    def __len__(self):
-        return self.tensor.shape[0]
-
-    def __getitem__(self, item) -> "ROIMasksMulticlass":
-        """
-        Returns:
-            ROIMasksMulticlass: Create a new :class:`ROIMasksMulticlass` by indexing.
-
-        The following usage are allowed:
-
-        1. `new_masks = masks[2:10]`: return a slice of masks.
-        2. `new_masks = masks[vector]`, where vector is a torch.BoolTensor
-           with `length = len(masks)`. Nonzero elements in the vector will be selected.
-
-        Note that the returned object might share storage with this object,
-        subject to Pytorch's indexing semantics.
-        """
-        t = self.tensor[item]
-        if t.dim() != 4:
-            raise ValueError(
-                f"Indexing on ROIMasks with {item} returns a tensor with shape {t.shape}!"
-            )
-        return ROIMasksMulticlass(t)
-
-    @torch.jit.unused
-    def __repr__(self) -> str:
-        s = self.__class__.__name__ + "("
-        s += "num_instances={})".format(len(self.tensor))
-        return s
-
-    @torch.jit.unused
-    def to_bitmasks(self, boxes: torch.Tensor, height, width, threshold=0.5):
-        """
-        Args:
-
-        """
-        from .ops import paste_masks_in_image
-
-        paste = retry_if_cuda_oom(paste_masks_in_image)
-        bitmasks = paste(
-            self.tensor,
-            boxes,
-            (height, width),
-            threshold=threshold,
-        )
-        return BitMasksMulticlass(bitmasks)

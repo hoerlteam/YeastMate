@@ -1,6 +1,101 @@
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
+
+class BoxLocalMasks:
+    """
+    Per-object soft masks stored only for an image region around each object's box,
+    instead of one full image-sized (C, H, W) array per object.
+
+    Args:
+        masks: list of arrays of shape (C, h_i, w_i)
+        origins: list of (y0, x0), position of each mask array in the image
+        image_shape: (H, W) of the full image
+    """
+
+    def __init__(self, masks, origins, image_shape):
+        assert len(masks) == len(origins)
+        self.masks = masks
+        self.origins = origins
+        self.image_shape = tuple(image_shape)
+
+    def __len__(self):
+        return len(self.masks)
+
+    def crop(self, i, x0, y0, x1, y1):
+        """Mask i in the image region [y0:y1, x0:x1] as a (C, y1-y0, x1-x0) array, zero outside the stored region."""
+        m = self.masks[i]
+        oy, ox = self.origins[i]
+        out = np.zeros((m.shape[0], y1 - y0, x1 - x0), dtype=m.dtype)
+        sy0, sy1 = max(y0, oy), min(y1, oy + m.shape[1])
+        sx0, sx1 = max(x0, ox), min(x1, ox + m.shape[2])
+        if sy1 > sy0 and sx1 > sx0:
+            out[:, sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = m[:, sy0 - oy:sy1 - oy, sx0 - ox:sx1 - ox]
+        return out
+
+
+def _interp_matrix(coords, size):
+    """
+    Bilinear sampling weights (len(coords), size) for normalized coordinates in [-1, 1],
+    as torch grid_sample(align_corners=False, padding_mode='zeros').
+    """
+    pos = ((coords + 1) * size - 1) / 2
+    i0 = np.floor(pos).astype(np.int64)
+    w1 = (pos - i0).astype(np.float32)
+    weights = np.zeros((len(coords), size), dtype=np.float32)
+    rows = np.arange(len(coords))
+    for idx, w in ((i0, 1 - w1), (i0 + 1, w1)):
+        valid = (idx >= 0) & (idx < size)
+        weights[rows[valid], idx[valid]] += w[valid]
+    return weights
+
+
+def paste_masks_box_local(masks, boxes, image_shape):
+    """
+    Paste (N, C, M, M) mask probabilities (relative to their boxes) into image coordinates, but only for
+    the region around each box (box +/- 1 px, clipped to the image) instead of a full image per object.
+
+    Resampling follows detectron2's paste_masks_in_image (CPU path): bilinear sampling of the box-relative
+    mask at the image pixel centers, as torch.nn.functional.grid_sample(align_corners=False,
+    padding_mode='zeros'), i.e. zeros outside the box. Since the sampling grid is separable, this is
+    computed as Wy @ mask @ Wx.T with two small interpolation matrices.
+
+    NOTE: this is not guaranteed to be bit-identical to the torch implementation (different order of
+    floating point operations), so occasionally a pixel right at the 0.5 mask threshold could flip
+    (on the YeastMate test images, results were identical). For guaranteed bit-exact results, paste
+    each mask with torch instead:
+
+        # x0, y0, x1, y1: region as below; bx0, by0, bx1, by1: box coordinates as 0-d float32 tensors
+        img_y = (torch.arange(y0, y1, dtype=torch.float32) + 0.5 - by0) / (by1 - by0) * 2 - 1
+        img_x = (torch.arange(x0, x1, dtype=torch.float32) + 0.5 - bx0) / (bx1 - bx0) * 2 - 1
+        grid = torch.stack([img_x[None, :].expand(len(img_y), -1), img_y[:, None].expand(-1, len(img_x))], dim=-1)
+        region = F.grid_sample(mask[None].float(), grid[None], align_corners=False)[0].to(torch.float16)
+
+    Args:
+        masks: (N, C, M, M) array of mask probabilities
+        boxes: (N, 4) array of boxes (x0, y0, x1, y1) in image coordinates, non-empty
+        image_shape: (H, W)
+    Returns:
+        BoxLocalMasks with float16 (C, h_i, w_i) arrays
+    """
+    img_h, img_w = image_shape
+    pasted, origins = [], []
+    for mask, (bx0, by0, bx1, by1) in zip(masks, boxes.astype(np.float32)):
+        x0, y0 = max(int(np.floor(bx0)) - 1, 0), max(int(np.floor(by0)) - 1, 0)
+        x1, y1 = min(int(np.ceil(bx1)) + 1, img_w), min(int(np.ceil(by1)) + 1, img_h)
+        gy = (np.arange(y0, y1, dtype=np.float32) + np.float32(0.5) - by0) / (by1 - by0) * 2 - 1
+        gx = (np.arange(x0, x1, dtype=np.float32) + np.float32(0.5) - bx0) / (bx1 - bx0) * 2 - 1
+        wy, wx = _interp_matrix(gy, mask.shape[1]), _interp_matrix(gx, mask.shape[2])
+        pasted.append((wy @ mask.astype(np.float32) @ wx.T).astype(np.float16))  # (C, h, w)
+        origins.append((y0, x0))
+    return BoxLocalMasks(pasted, origins, image_shape)
+
+
+def _to_numpy(x):
+    # accept torch tensors (on any device) as well as numpy arrays / scalars
+    return x.cpu().numpy() if hasattr(x, 'cpu') else np.asarray(x)
+
+
 def _match_scores(scores, composition, optional_object_score_threshold=0.25):
     
     # build score matrix:
@@ -92,36 +187,54 @@ def _resolve_subobjects(parent_class, scores, possible_compositions,
 
 def postproc_multimask(inst, possible_compositions,
                        optional_object_score_threshold=0.25, parent_override_thresh=2.0,
-                       cls_offset = {1:1, 2:3}, score_thresholds = {0:0.9, 1:0.5, 2:0.5}, single_cell_mask_treshold=0.5):
+                       cls_offset = {1:1, 2:3}, score_thresholds = {0:0.9, 1:0.5, 2:0.5}, single_cell_mask_treshold=0.5,
+                       image_shape=None):
+    """
+    Args:
+        inst: raw network outputs for one image (detectron2 Instances or any object with these attributes,
+            torch tensors or numpy arrays): pred_boxes (Boxes or (N, 4)), scores (N,), pred_classes (N,),
+            pred_masks (N, 1, C, M, M) or (N, C, M, M) mask probabilities relative to each box
+        image_shape: (H, W), defaults to inst.image_size
+    Returns:
+        detections dict, (H, W) uint16 label image of single cells
+    """
 
     # make sure keys in score_thresholds are int
     # (might be str if we read directly from JSON)
     score_thresholds = {int(k): v for k, v in score_thresholds.items()}
 
-    boxes = list(inst.pred_boxes)
-    boxes = [tuple(box.cpu().numpy()) for box in boxes]
+    if image_shape is None:
+        image_shape = tuple(int(s) for s in inst.image_size)
 
-    masks = list(inst.pred_masks)
-    masks = [mask.cpu().numpy() for mask in masks]
+    boxes = _to_numpy(getattr(inst.pred_boxes, 'tensor', inst.pred_boxes)).reshape(-1, 4)
+    scores = _to_numpy(inst.scores).reshape(-1)
+    labels = _to_numpy(inst.pred_classes).reshape(-1)
+    roi_masks = _to_numpy(inst.pred_masks)
+    if roi_masks.ndim == 5:
+        roi_masks = roi_masks[:, 0]  # (N, 1, C, M, M) as returned by the mask head
 
-    scores = list(inst.scores)
-    scores = [float(score.cpu().numpy()) for score in scores]
+    # drop empty boxes (no masks can be pasted for them)
+    keep = (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])
+    boxes, scores, labels, roi_masks = boxes[keep], scores[keep], labels[keep], roi_masks[keep]
 
-    classes = list(inst.pred_classes)
-    labels = [cls.cpu().numpy() for cls in classes]
-            
-    tensorboxes = np.stack(list(boxes))
+    detections = {}
+    output_mask = np.zeros(image_shape, dtype=np.uint16)
+
+    if len(boxes) == 0:
+        return detections, output_mask
+
+    # paste masks only around each box; we only ever read them inside a box via
+    # crop_mask(object index, x0, y0, x1, y1) -> (C, h, w), zero outside the pasted region
+    crop_mask = paste_masks_box_local(roi_masks, boxes, image_shape).crop
+
+    tensorboxes = boxes
+    boxes = [tuple(box) for box in boxes]
+    scores = [float(score) for score in scores]
 
     x_centroids = tensorboxes[:,0] + (tensorboxes[:,2] - tensorboxes[:,0])//2
     y_centroids = tensorboxes[:,1] + (tensorboxes[:,3] - tensorboxes[:,1])//2
 
     pts = np.stack([x_centroids, y_centroids], axis=1)
-
-    detections = {}
-    output_mask = np.zeros(masks[0].shape[1:], dtype=np.uint16)
-
-    if len(boxes) == 0:
-        return detections, output_mask
 
     # keep track of already assigned subobjects
     # -> we do not want to assign them to another compond object
@@ -136,7 +249,7 @@ def postproc_multimask(inst, possible_compositions,
         if labels[n] == 0 and scores[n] > score_thresholds[0]:
 
             x0, y0, x1, y1 = map(int, boxes[n])
-            single_cell_mask_bin = masks[n][1][y0:y1, x0:x1] > single_cell_mask_treshold
+            single_cell_mask_bin = crop_mask(n, x0, y0, x1, y1)[1] > single_cell_mask_treshold
 
             # do not add cells with empty mask after thresholding
             if single_cell_mask_bin.sum() == 0:
@@ -180,8 +293,8 @@ def postproc_multimask(inst, possible_compositions,
 
                     x0, y0, x1, y1 = map(int, boxes[boxidx])
 
-                    multicellular_mask_slice = masks[n][:, y0:y1, x0:x1]
-                    single_cell_mask_bin = masks[boxidx][1][y0:y1, x0:x1] > single_cell_mask_treshold
+                    multicellular_mask_slice = crop_mask(n, x0, y0, x1, y1)
+                    single_cell_mask_bin = crop_mask(boxidx, x0, y0, x1, y1)[1] > single_cell_mask_treshold
 
                     # ignore single cells with empty masks
                     # (would lead to NaNs, exceptions during LAP assignment)

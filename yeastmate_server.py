@@ -12,12 +12,16 @@ import platform
 if platform.system() == 'Windows':
     os.environ['FOR_DISABLE_CONSOLE_CTRL_HANDLER'] = '1'
 
+# MPS acceleration not available for some operations, activate CPU fallback
+# TODO: only enable on platforms that could use MPS?
+# os.environ['PYTORCH_ENABLE_MPS_FALLBACK'] = '1'
+
 import torch
 import numpy as np
 from flask import Flask, request
 from waitress import serve
-from tifffile import imread, imsave
-
+from tifffile import imread
+from tifffile import imwrite as imsave
 from yeastmatedetector import __version__ as yeastmate_version
 from yeastmatedetector.inference import YeastMatePredictor
 
@@ -41,9 +45,27 @@ if __name__ == '__main__':
 
     # move model to GPU/CPU
     if args.gpu:
+
         # check if we have a GPU and the specified GPU index is valid
         if torch.cuda.is_available() and torch.cuda.device_count() > args.gpu_index:
             pred.model.to(torch.device(f'cuda:{args.gpu_index}'))
+
+        # Apple Silicon GPU (MPS); getattr guards older torch versions without torch.backends.mps
+        # NOTE: workarouds seem to be no longer necessary on current torch, detectron2
+        elif getattr(torch.backends, 'mps', None) is not None and torch.backends.mps.is_available():
+            # topk will fail even with fallback flag on k>16
+            # monkey-patch topk to use manual CPU fallback
+            # def topk_mps_fallback(self, k, *args, **kwargs):
+            #     if k > 16:
+            #         res = torch.topk(self.cpu(), k, *args, **kwargs)
+            #         return res.values.to(self.device), res.indices.to(self.device)
+            #     else:
+            #         return torch.topk(self, k, *args, **kwargs)
+            # torch.Tensor.topk = topk_mps_fallback
+
+            # logging.warn(f'Using experimental MPS acceleration.')
+            pred.model.to(torch.device('mps'))
+
         else:
             logging.warn(f'GPU:{args.gpu_index} is not available, falling back to CPU detection.')
             pred.model.cpu()

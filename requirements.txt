@@ -1,15 +1,11 @@
-waitress
-flask
-flask_cors
-scikit-image
-scipy
+# Install PyTorch first, matching your hardware (CPU / CUDA / Apple Silicon): https://pytorch.org/get-started
+# detectron2 is built from source against it, so install these with:
+#   pip install --no-build-isolation -r requirements.txt
 numpy
-opencv-python
-huey
-napari
-PyQt5
-pims
-jpype1
-pillow
-git+https://github.com/facebookresearch/detectron2.git@v0.5
-git+https://github.com/hoerlteam/YeastMate.git
+scipy
+scikit-image
+tifffile
+flask
+waitress
+# detectron2 has no recent releases (last tag v0.6, 2021); pinned to the commit YeastMate was tested with
+git+https://github.com/facebookresearch/detectron2.git@247691a1c292654867deb35cabb27f18d75a1363

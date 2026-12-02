@@ -22,7 +22,6 @@ setuptools.setup(
     python_requires='>=3.6.9',
     install_requires=[
         "scikit-image",
-        "imgaug",
         "numpy",
         'scipy',
         'flask',

@@ -10,10 +10,6 @@ from skimage.measure import regionprops
 from skimage.exposure import rescale_intensity
 from skimage.transform import rescale
 
-from imgaug import augmenters as iaa
-from imgaug.augmentables.bbs import BoundingBox, BoundingBoxesOnImage
-from imgaug.augmentables.segmaps import SegmentationMapsOnImage
-
 from detectron2.structures import (
     BitMasks,
     Boxes,
@@ -35,6 +31,36 @@ class DictGetter:
 
         else:
             raise ValueError("Training data path is not set!")
+
+def random_crop_flip_rot90(arrays, crop_size, rng=np.random):
+    """
+    Apply the same random geometric augmentation to all arrays (each (H, W) or (H, W, C), same H, W):
+    - crop to crop_size x crop_size at a uniformly random position (dimensions smaller than crop_size
+      are left as they are, not padded)
+    - horizontal and vertical flip, each with probability 0.5
+    - rotation by k * 90 degrees, k uniform in {0, 1, 2, 3}
+
+    Pure indexing, so label maps stay exact. Replaces the imgaug pipeline used previously
+    (CropToFixedSize, Fliplr(0.5), Flipud(0.5), Rot90(k=(0, 3))). Unlike imgaug's Rot90 (keep_size=True),
+    non-square crops are not resized back after odd rotations (only relevant for images < crop_size).
+    """
+    h, w = arrays[0].shape[:2]
+    y0 = rng.randint(0, max(h - crop_size, 0) + 1)
+    x0 = rng.randint(0, max(w - crop_size, 0) + 1)
+    flip_lr, flip_ud = rng.rand() < 0.5, rng.rand() < 0.5
+    k = rng.randint(4)
+
+    out = []
+    for a in arrays:
+        assert a.shape[:2] == (h, w), (a.shape, (h, w))
+        a = a[y0:y0 + crop_size, x0:x0 + crop_size]
+        if flip_lr:
+            a = a[:, ::-1]
+        if flip_ud:
+            a = a[::-1]
+        out.append(np.ascontiguousarray(np.rot90(a, k, axes=(0, 1))))
+    return out
+
 
 def annotations_to_instances(annos, image_size, mask_format="bitmaskmulticlass"):
     """
@@ -239,24 +265,13 @@ class MaskDetectionLoader(DatasetMapper):
 
         mask = dataset_dict['sem_seg'].astype(np.uint16)
 
-        segmap = SegmentationMapsOnImage(mask, shape=image.shape)
-
-        seq = iaa.Sequential([
-            iaa.CropToFixedSize(width=self.cfg.INPUT.CROP_SIZE, height=self.cfg.INPUT.CROP_SIZE),
-            iaa.Fliplr(0.5),
-            iaa.Flipud(0.5),
-            iaa.Rot90(k=(0, 3)),
-        ])
-
-        image, segmap = seq(image=image, segmentation_maps=segmap)
+        # same random crop / flips / rotation for image and (H, W, 7) label maps
+        image, segmap = random_crop_flip_rot90([image, mask], self.cfg.INPUT.CROP_SIZE)
 
         image_shape = image.shape[:2]  # h, w
-            
+
         # Convert image to tensor for pytorch model.
         dataset_dict["image"] = torch.as_tensor(image.transpose(2, 0, 1).astype("float32"))
-
-        # Convert masks back to detectron2 annotation format.
-        segmap = segmap.get_arr()
 
         # Convert boxes back to detectron2 annotation format.
         annos = []

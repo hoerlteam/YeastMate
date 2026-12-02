@@ -11,6 +11,5 @@ PyQt5
 pims
 jpype1
 pillow
-imgaug
 git+https://github.com/facebookresearch/detectron2.git@v0.5
 git+https://github.com/hoerlteam/YeastMate.git

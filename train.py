@@ -2,16 +2,13 @@ import os
 from datetime import datetime
 
 import detectron2.utils.comm as comm
-from detectron2.config import get_cfg
 from detectron2.utils.logger import setup_logger
 from detectron2.engine import default_argument_parser, DefaultTrainer, launch, default_setup
 from detectron2.data import build_detection_test_loader, build_detection_train_loader, DatasetCatalog, MetadataCatalog
 
-from yeastmatedetector.data import MaskDetectionLoader, DictGetter
-from yeastmatedetector.utils import copy_code, initialize_new_config_values
-
-from yeastmatedetector.models import *
-from yeastmatedetector.multimaskrcnn import *
+from yeastmatedetector.training import get_cfg  # also registers YeastMate's model parts with detectron2
+from yeastmatedetector.training.data import MaskDetectionLoader, DictGetter
+from yeastmatedetector.training.utils import copy_code
 
 class Trainer(DefaultTrainer):
     @classmethod
@@ -19,9 +16,8 @@ class Trainer(DefaultTrainer):
         return build_detection_train_loader(cfg, mapper=MaskDetectionLoader(cfg, True))
 
 def setup(args):
-    cfg = get_cfg()
-    cfg = initialize_new_config_values(cfg)
-    cfg.merge_from_file(args.config_file)
+    cfg = get_cfg(args.config_file)
+    cfg.merge_from_list(args.opts)  # command line overrides, e.g. SOLVER.MAX_ITER 1000
 
     date_time = datetime.now().strftime("%m%d%y_%H%M%S")
     cfg.OUTPUT_DIR = os.path.join(cfg.OUTPUT_DIR, cfg.DATASETS.TRAIN[0], date_time)

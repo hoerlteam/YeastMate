@@ -12,10 +12,6 @@ import platform
 if platform.system() == 'Windows':
     os.environ['FOR_DISABLE_CONSOLE_CTRL_HANDLER'] = '1'
 
-# MPS acceleration not available for some operations, activate CPU fallback
-# TODO: only enable on platforms that could use MPS?
-# os.environ['PYTORCH_ENABLE_MPS_FALLBACK'] = '1'
-
 import torch
 import numpy as np
 from flask import Flask, request
@@ -24,6 +20,19 @@ from tifffile import imread
 from tifffile import imwrite as imsave
 from yeastmatedetector import __version__ as yeastmate_version
 from yeastmatedetector.inference import YeastMatePredictor
+
+
+def select_device(use_gpu, gpu_index):
+    if not use_gpu:
+        return torch.device('cpu')
+    # check if we have a CUDA GPU and the specified GPU index is valid
+    if torch.cuda.is_available() and torch.cuda.device_count() > gpu_index:
+        return torch.device(f'cuda:{gpu_index}')
+    # Apple Silicon GPU (MPS); getattr guards older torch versions without torch.backends.mps
+    if getattr(torch.backends, 'mps', None) is not None and torch.backends.mps.is_available():
+        return torch.device('mps')
+    logging.warning(f'GPU:{gpu_index} is not available, falling back to CPU detection.')
+    return torch.device('cpu')
 
 
 if __name__ == '__main__':
@@ -40,42 +49,8 @@ if __name__ == '__main__':
     # init app
     app = Flask(__name__)
 
-    # setup predictor with given config, model
-    pred = YeastMatePredictor(args.config, args.model)
-
-    # move model to GPU/CPU
-    if args.gpu:
-
-        # check if we have a GPU and the specified GPU index is valid
-        if torch.cuda.is_available() and torch.cuda.device_count() > args.gpu_index:
-            pred.model.to(torch.device(f'cuda:{args.gpu_index}'))
-
-        # Apple Silicon GPU (MPS); getattr guards older torch versions without torch.backends.mps
-        # NOTE: workarouds seem to be no longer necessary on current torch, detectron2
-        elif getattr(torch.backends, 'mps', None) is not None and torch.backends.mps.is_available():
-            # topk will fail even with fallback flag on k>16
-            # monkey-patch topk to use manual CPU fallback
-            # def topk_mps_fallback(self, k, *args, **kwargs):
-            #     if k > 16:
-            #         res = torch.topk(self.cpu(), k, *args, **kwargs)
-            #         return res.values.to(self.device), res.indices.to(self.device)
-            #     else:
-            #         return torch.topk(self, k, *args, **kwargs)
-            # torch.Tensor.topk = topk_mps_fallback
-
-            # logging.warn(f'Using experimental MPS acceleration.')
-            pred.model.to(torch.device('mps'))
-
-        else:
-            logging.warn(f'GPU:{args.gpu_index} is not available, falling back to CPU detection.')
-            pred.model.cpu()
-    else:
-        pred.model.cpu()
-
-    # read postprocessing parameters from config
-    cfg_oo_score_thresh =  pred.cfg['POSTPROCESSING']['OPTIONAL_OBJECT_SCORE_THRESHOLD']
-    cfg_override_thresh = pred.cfg['POSTPROCESSING']['PARENT_OVERRIDE_THRESHOLD']
-    cfg_possible_comps = pred.cfg['POSTPROCESSING']['POSSIBLE_COMPS']
+    # setup predictor with given config, model on GPU (CUDA or Apple Silicon MPS) or CPU
+    pred = YeastMatePredictor(args.config, args.model, device=select_device(args.gpu, args.gpu_index))
 
     @app.route('/status', methods=['GET'])
     def get_status():
@@ -98,20 +73,12 @@ if __name__ == '__main__':
             threshs = json.load(request.files['annotations'])
 
             # read image from request
+            # (normalized and rescaled by the client already)
             img = imread(request.files['image'])
             img = img.astype(np.float32)
-            img_t = YeastMatePredictor.image_to_tensor(img)
 
-            # run network
-            with torch.no_grad():
-                instances = pred.model([img_t])[0]['instances']
-
-            # do postprocessing
-            things, mask = YeastMatePredictor.postprocess_instances(instances,
-                        possible_comps = cfg_possible_comps,
-                        optional_object_score_threshold=cfg_oo_score_thresh,
-                        parent_override_threshold=cfg_override_thresh,
-                        score_thresholds=threshs)
+            # run network and postprocessing (settings from config)
+            things, mask = pred.predict(img, score_thresholds=threshs)
 
             # encode mask image as base64
             maskbytes = BytesIO()
@@ -136,7 +103,7 @@ if __name__ == '__main__':
     # run server, listen for external connections as well
     # TODO: make port settable
     # app.run(host='0.0.0.0', port=args.port, debug=False)
-    print(f'Running YeastMate detection server on port {args.port}. Press Ctrl-C to quit.')
+    print(f'Running YeastMate detection server ({pred.device}) on port {args.port}. Press Ctrl-C to quit.')
 
     serve(app, host='0.0.0.0', port=args.port)
 

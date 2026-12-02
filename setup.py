@@ -21,10 +21,16 @@ setuptools.setup(
     ],
     python_requires='>=3.6.9',
     install_requires=[
-        "scikit-image",
+        "torch",
+        "torchvision",
         "numpy",
-        'scipy',
-        'flask',
-        'waitress'
-    ]
+        "scipy",
+        "scikit-image",
+        "tifffile",
+        "pyyaml",
+        "flask",
+        "waitress",
+    ],
+    # detectron2 (training only) is not on PyPI, see requirements-train.txt
+    package_data={"yeastmatedetector": ["configs/*.yaml"]},
 )
